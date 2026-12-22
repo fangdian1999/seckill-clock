@@ -54,8 +54,9 @@ final class PipClockController: NSObject, ObservableObject, AVPictureInPictureCo
     private var endObserver: NSObjectProtocol?
     private let audio = SilentAudioPlayer()
 
-    private let frameWidth = 960
-    private let frameHeight = 540
+    // 更扁的宽高比（2.33:1）让系统生成的 PiP 窗口更矮、视觉上更小。
+    private let frameWidth = 1120
+    private let frameHeight = 480
     private let ciContext = CIContext()
     private var sourceTrackID: CMPersistentTrackID = kCMPersistentTrackID_Invalid
 
@@ -214,15 +215,17 @@ final class PipClockController: NSObject, ObservableObject, AVPictureInPictureCo
         writer.startWriting()
         writer.startSession(atSourceTime: .zero)
 
-        // 10 帧 / 10fps = 1 秒，够短、缓存小；循环播放时靠合成刷新时钟。
-        let fps: Int32 = 10
-        for i in 0..<10 {
+        // 30fps × 6 秒 = 180 帧：视频够长、帧率够高，AVPlayer 不会频繁 seek，
+        // 画中画才能稳定按 30fps 刷新合成时钟（原来 1 秒 10 帧会被节流成约 1fps）。
+        let fps: Int32 = 30
+        let frameCount: Int64 = 180
+        for i in 0..<frameCount {
             while !input.isReadyForMoreMediaData {
-                Thread.sleep(forTimeInterval: 0.01)
+                Thread.sleep(forTimeInterval: 0.005)
             }
             guard let pb = makePixelBuffer() else { continue }
             fillBlack(pb)
-            adaptor.append(pb, withPresentationTime: CMTime(value: Int64(i), timescale: fps))
+            adaptor.append(pb, withPresentationTime: CMTime(value: i, timescale: fps))
         }
         input.markAsFinished()
 
@@ -291,13 +294,15 @@ final class PipClockController: NSObject, ObservableObject, AVPictureInPictureCo
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
         formatter.dateFormat = "HH:mm:ss"
-        let tenth = Int((now.timeIntervalSince1970 - floor(now.timeIntervalSince1970)) * 10)
-        let timeString = "\(formatter.string(from: now)).\(tenth)"
+        // 两位百分秒，配合 30fps 合成，数字每秒刷新约 30 次（原来 1 位只有 10 次且被节流）。
+        let hundredth = Int((now.timeIntervalSince1970 - floor(now.timeIntervalSince1970)) * 100)
+        let timeString = String(format: "%@.%02d", formatter.string(from: now), hundredth)
 
+        // 布局基于 1120×480：时间大字居中偏上，倒计时与脚注在下方。
         (timeString as NSString).draw(
-            in: CGRect(x: 0, y: 240, width: frameWidth, height: 190),
+            in: CGRect(x: 0, y: 195, width: frameWidth, height: 200),
             withAttributes: [
-                .font: UIFont.monospacedDigitSystemFont(ofSize: 132, weight: .medium),
+                .font: UIFont.monospacedDigitSystemFont(ofSize: 176, weight: .medium),
                 .foregroundColor: UIColor.white,
                 .paragraphStyle: paragraph
             ]
@@ -306,9 +311,9 @@ final class PipClockController: NSObject, ObservableObject, AVPictureInPictureCo
         let remaining = SharedStore.targetDate.map { $0.timeIntervalSince(now) } ?? 0
         let line = "距 \(SharedStore.eventName) 开抢   \(Self.formatRemaining(remaining))"
         (line as NSString).draw(
-            in: CGRect(x: 0, y: 150, width: frameWidth, height: 70),
+            in: CGRect(x: 0, y: 118, width: frameWidth, height: 70),
             withAttributes: [
-                .font: UIFont.systemFont(ofSize: 40, weight: .medium),
+                .font: UIFont.systemFont(ofSize: 46, weight: .medium),
                 .foregroundColor: UIColor(red: 1.0, green: 0.75, blue: 0.32, alpha: 1),
                 .paragraphStyle: paragraph
             ]
@@ -318,9 +323,9 @@ final class PipClockController: NSObject, ObservableObject, AVPictureInPictureCo
             ? "已校准北京时间 · \(SharedStore.syncSource)"
             : "⚠ 未校准，暂用本机时间"
         (footer as NSString).draw(
-            in: CGRect(x: 0, y: 45, width: frameWidth, height: 50),
+            in: CGRect(x: 0, y: 28, width: frameWidth, height: 50),
             withAttributes: [
-                .font: UIFont.systemFont(ofSize: 26, weight: .regular),
+                .font: UIFont.systemFont(ofSize: 30, weight: .regular),
                 .foregroundColor: UIColor(white: 0.65, alpha: 1),
                 .paragraphStyle: paragraph
             ]
