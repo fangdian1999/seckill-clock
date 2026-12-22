@@ -128,7 +128,10 @@ final class PipClockController: NSObject, ObservableObject, AVPictureInPictureCo
         // 视频合成：每帧都用 CoreGraphics 画一次实时时钟。
         // 自己创建 pixelBuffer，不依赖 sourceFrame，避免帧不可写/不可用的问题。
         let trackID = sourceTrackID
-        let composition = AVVideoComposition(asset: asset) { [weak self] request in
+        // 必须显式写 applyingCVPixelBuffer 标签：否则 Swift 会歧义匹配到
+        // applyingCIFiltersWithHandler 版本，闭包参数变成 AVAsynchronousCIImageFilteringRequest
+        // （没有 sourceFrame / finishVideoComposition(with:)）导致编译失败。
+        let composition = AVVideoComposition(asset: asset, applyingCVPixelBuffer: { [weak self] request in
             guard let self, let buffer = self.makePixelBuffer() else {
                 // 极端情况下拿不到 buffer，用源帧顶上，保证渲染管线不卡住。
                 if let fallback = request.sourceFrame(byTrackID: trackID) {
@@ -138,7 +141,7 @@ final class PipClockController: NSObject, ObservableObject, AVPictureInPictureCo
             }
             self.drawClock(into: buffer)
             request.finishVideoComposition(with: buffer)
-        }
+        })
         item.videoComposition = composition
 
         let player = AVPlayer(playerItem: item)
