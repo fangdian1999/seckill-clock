@@ -7,45 +7,55 @@ import UIKit
 
 enum PipError: LocalizedError {
     case unsupported
-    var errorDescription: String? { "当前设备或系统版本不支持画中画" }
+    case noVideoTrack
+    var errorDescription: String? {
+        switch self {
+        case .unsupported: return "当前设备或系统版本不支持画中画"
+        case .noVideoTrack: return "无法创建画中画视频源"
+        }
+    }
 }
 
-/// 悬浮窗本体：把校准时钟画成「实时视频帧」送进系统画中画。
+/// 悬浮窗本体（方案 B：AVPlayer 真实视频 + 视频合成实时绘制时钟）。
 ///
-/// 原理：iOS 15+ 的 AVPictureInPictureController 支持以
-/// AVSampleBufferDisplayLayer 作为内容源，不要求真的有一路视频播放。
-/// 我们用 CADisplayLink 每 100ms 把时钟文字用 CoreGraphics 画进
-/// CVPixelBuffer，包成 CMSampleBuffer 送进去，PiP 窗口就成了一个悬浮时钟。
+/// 之前用 AVSampleBufferDisplayLayer 手动塞帧，多次出现纯黑画面，
+/// 原因是系统对这个内容源的实时帧支持很挑剔（尤其自签环境）。
+/// 换成系统最成熟的路线：
+///   1) 运行时生成一个 960x540 的黑底占位视频（只生成一次，缓存到临时目录）；
+///   2) 用 AVVideoComposition(applyingCVPixelBuffer:) 在每一帧上画实时校准时钟；
+///   3) AVPlayer 循环播放，AVPlayerLayer 挂到 hostingView；
+///   4) AVPictureInPictureController(playerLayer:) 显示，requiresLinearPlayback 隐藏控制条。
 ///
-/// 注意：因为显示的是秒级时间，10fps 足够，比 60fps 省电得多。
-final class PipClockController: NSObject, ObservableObject,
-    AVPictureInPictureControllerDelegate, AVPictureInPictureSampleBufferPlaybackDelegate {
+/// 关键：hostingView 必须真实出现在屏幕可见区域（见 MainView 里的预览窗），
+/// 否则 AVPlayerLayer 不参与渲染，画中画会拿到黑屏。
+final class PipClockController: NSObject, ObservableObject, AVPictureInPictureControllerDelegate {
 
     static let shared = PipClockController()
 
     @Published private(set) var isActive = false
     @Published private(set) var status = "未开启"
 
-    /// 承载显示层的视图。必须真实挂在 window 上、且不能透明，
-    /// 否则系统画中画抓不到画面，只会显示纯黑。
-    /// 在 SwiftUI 里用 offset 移到屏幕外，用户看不到，但 layer 仍在 window 上。
+    /// 播放器图层宿主：必须真实挂在 window 上、且处于屏幕可见区域。
+    /// 在 SwiftUI 里作为 App 内的一个小预览窗显示，既是预览也是 PiP 的渲染宿主。
     let hostingView: UIView = {
-        let view = UIView(frame: CGRect(x: 0, y: 0, width: 120, height: 68))
+        let view = UIView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
         view.backgroundColor = .black
         view.alpha = 1.0
         view.isHidden = false
+        view.isUserInteractionEnabled = false
         return view
     }()
 
-    private var displayLayer: AVSampleBufferDisplayLayer?
+    private var player: AVPlayer?
+    private var playerLayer: AVPlayerLayer?
     private var pipController: AVPictureInPictureController?
-    private var displayLink: CADisplayLink?
     private var possibleObservation: NSKeyValueObservation?
-    /// 显示层的时间基准：让它按「当前真实时间」解释每一帧，帧才能立即上屏。
-    private var timebase: CMTimebase?
+    private var endObserver: NSObjectProtocol?
     private let audio = SilentAudioPlayer()
+
     private let frameWidth = 960
     private let frameHeight = 540
+    private var sourceTrackID: CMPersistentTrackID = kCMPersistentTrackID_Invalid
 
     private override init() { super.init() }
 
@@ -55,15 +65,11 @@ final class PipClockController: NSObject, ObservableObject,
         do {
             try prepare()
             try audio.start()
-            // 先画几帧，确保 PiP 启动那一刻 layer 里已经有画面
-            for _ in 0..<8 { renderFrame() }
-            startRendering()
-            // 让系统重新向 delegate 索取一次播放状态（实时内容返回 infinite 时间范围）
-            pipController?.invalidatePlaybackState()
+            player?.play()
             status = "正在开启画中画…"
 
-            // isPictureInPicturePossible 要等第一帧送进去之后才变 true，
-            // 用 KVO 等它就绪再调 startPictureInPicture()，比硬编码 delay 稳。
+            // isPictureInPicturePossible 要等视频首帧就绪后才变 true，
+            // 用 KVO 等它就绪再启动，比硬编码 delay 稳。
             possibleObservation = pipController?.observe(
                 \.isPictureInPicturePossible,
                 options: [.initial, .new]
@@ -85,15 +91,24 @@ final class PipClockController: NSObject, ObservableObject,
         if let pip = pipController, pip.isPictureInPictureActive {
             pip.stopPictureInPicture()
         }
-        displayLink?.invalidate()
-        displayLink = nil
-        displayLayer?.flush()
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+        }
+        endObserver = nil
+        player?.pause()
+        player?.seek(to: .zero)
         audio.stop()
         isActive = false
         status = "已关闭"
     }
 
-    // MARK: - 初始化画中画
+    /// 宿主视图尺寸由 SwiftUI 决定，回到主队列时把播放器图层同步成实际 bounds。
+    func syncPlayerLayerFrame() {
+        guard let layer = playerLayer else { return }
+        layer.frame = hostingView.bounds
+    }
+
+    // MARK: - 初始化播放链
 
     private func prepare() throws {
         guard pipController == nil else { return }
@@ -101,114 +116,109 @@ final class PipClockController: NSObject, ObservableObject,
             throw PipError.unsupported
         }
 
-        let layer = AVSampleBufferDisplayLayer()
+        let videoURL = try makePlaceholderVideo()
+        let asset = AVAsset(url: videoURL)
+        guard let track = asset.tracks(withMediaType: .video).first else {
+            throw PipError.noVideoTrack
+        }
+        sourceTrackID = track.trackID
+
+        let item = AVPlayerItem(asset: asset)
+
+        // 视频合成：每帧都用 CoreGraphics 画一次实时时钟。
+        // 自己创建 pixelBuffer，不依赖 sourceFrame，避免帧不可写/不可用的问题。
+        let trackID = sourceTrackID
+        let composition = AVVideoComposition(asset: asset) { [weak self] request in
+            guard let self, let buffer = self.makePixelBuffer() else {
+                // 极端情况下拿不到 buffer，用源帧顶上，保证渲染管线不卡住。
+                if let fallback = request.sourceFrame(byTrackID: trackID) {
+                    request.finishVideoComposition(with: fallback)
+                }
+                return
+            }
+            self.drawClock(into: buffer)
+            request.finishVideoComposition(with: buffer)
+        }
+        item.videoComposition = composition
+
+        let player = AVPlayer(playerItem: item)
+        player.isMuted = true
+        player.actionAtItemEnd = .none
+        self.player = player
+
+        // 循环播放：到末尾从头再来，视频合成会继续刷新时钟。
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.player?.seek(to: .zero) { _ in self.player?.play() }
+        }
+
+        let layer = AVPlayerLayer(player: player)
         layer.frame = hostingView.bounds
         layer.videoGravity = .resizeAspect
         layer.backgroundColor = UIColor.black.cgColor
-
-        // 关键修复①：给显示层设置基于本机时钟的时间基准，rate=1 让它正常走。
-        // 这样每一帧的 PTS 用「当前时间」就能被立即显示，而不是排队等待。
-        var tb: CMTimebase?
-        CMTimebaseCreateWithMasterClock(
-            allocator: kCFAllocatorDefault,
-            masterClock: CMClockGetHostTimeClock(),
-            timebaseOut: &tb
-        )
-        if let tb = tb {
-            CMTimebaseSetRate(tb, rate: 1.0)
-            layer.controlTimebase = tb
-            timebase = tb
-        }
-
         hostingView.layer.addSublayer(layer)
-        displayLayer = layer
+        playerLayer = layer
 
-        let source = AVPictureInPictureController.ContentSource(
-            sampleBufferDisplayLayer: layer,
-            playbackDelegate: self
-        )
-        let controller = AVPictureInPictureController(contentSource: source)
+        guard let controller = AVPictureInPictureController(playerLayer: layer) else {
+            throw PipError.unsupported
+        }
         controller.delegate = self
-        controller.canStartPictureInPictureAutomaticallyFromInline = true
-        // 关键：让画中画进入「线性播放」模式，系统就不会显示快进/快退那一排控制条。
-        // 实时时钟没有可跳转的时间轴，关掉这些按钮才不会遮挡时间。
+        // 隐藏播放/暂停/快进快退那一排控制条，只留纯时钟画面。
         controller.requiresLinearPlayback = true
+        controller.canStartPictureInPictureAutomaticallyFromInline = true
         pipController = controller
     }
 
-    // MARK: - 逐帧渲染
+    // MARK: - 生成占位视频（一次）
 
-    private func startRendering() {
-        guard displayLink == nil else { return }
-        let link = CADisplayLink(target: self, selector: #selector(tick))
-        link.preferredFramesPerSecond = 10
-        link.add(to: .main, forMode: .common)
-        displayLink = link
-    }
+    private func makePlaceholderVideo() throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pip_clock_placeholder.mp4")
+        if FileManager.default.fileExists(atPath: url.path) { return url }
 
-    @objc private func tick() {
-        // 直接在主线程渲染：frame 只有一帧静态文字，绘制开销极小，
-        // 且避免后台线程操作 UIKit 绘图上下文导致偶发黑帧。
-        renderFrame()
-    }
-
-    private func renderFrame() {
-        guard let layer = displayLayer else { return }
-        guard let pixelBuffer = makePixelBuffer() else { return }
-        guard drawClock(into: pixelBuffer) else { return }
-
-        var formatDescription: CMVideoFormatDescription?
-        let fmtStatus = CMVideoFormatDescriptionCreateForImageBuffer(
-            allocator: kCFAllocatorDefault,
-            imageBuffer: pixelBuffer,
-            formatDescriptionOut: &formatDescription
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        let settings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: frameWidth,
+            AVVideoHeightKey: frameHeight,
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: 600_000,
+                AVVideoMaxKeyFrameIntervalKey: 10
+            ]
+        ]
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+        input.expectsMediaDataInRealTime = false
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
+            ]
         )
-        guard fmtStatus == noErr, let format = formatDescription else { return }
+        guard writer.canAdd(input) else { throw PipError.noVideoTrack }
+        writer.add(input)
+        writer.startWriting()
+        writer.startSession(atSourceTime: .zero)
 
-        // 关键修复②：PTS 用时间基准的「当前时刻」，和 layer 的时间线完全一致。
-        let pts: CMTime
-        if let tb = timebase {
-            pts = CMTimebaseGetTime(tb)
-        } else {
-            pts = CMTime(seconds: CACurrentMediaTime(), preferredTimescale: 600)
+        // 10 帧 / 10fps = 1 秒，够短、缓存小；循环播放时靠合成刷新时钟。
+        let fps: Int32 = 10
+        for i in 0..<10 {
+            while !input.isReadyForMoreMediaData {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            guard let pb = makePixelBuffer() else { continue }
+            fillBlack(pb)
+            adaptor.append(pb, withPresentationTime: CMTime(value: Int64(i), timescale: fps))
         }
-        var timing = CMSampleTimingInfo(
-            duration: CMTime(value: 1, timescale: 10),
-            presentationTimeStamp: pts,
-            decodeTimeStamp: .invalid
-        )
+        input.markAsFinished()
 
-        // 关键修复③：用 CreateForImageBuffer 而不是 CreateReadyWithImageBuffer，
-        // 产出带 sample 的 buffer，「立即显示」标记才能正确挂上去。
-        var sampleBuffer: CMSampleBuffer?
-        let status = CMSampleBufferCreateForImageBuffer(
-            allocator: kCFAllocatorDefault,
-            imageBuffer: pixelBuffer,
-            dataReady: true,
-            makeDataReadyCallback: nil,
-            refcon: nil,
-            formatDescription: format,
-            sampleTiming: &timing,
-            sampleBufferOut: &sampleBuffer
-        )
-        guard status == noErr, let buffer = sampleBuffer else { return }
-
-        // 关键修复：给这一帧打上「立即显示」标记。
-        // 否则 enqueue 的帧要等到它的 PTS 时刻才显示；PiP 用自己的时间基准，
-        // 我们写的 CACurrentMediaTime() 与它对不上，帧就一直排队不显示 → 悬浮窗纯黑。
-        if let attachments = CMSampleBufferGetSampleAttachmentsArray(buffer, createIfNecessary: true),
-           CFArrayGetCount(attachments) > 0 {
-            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
-            CFDictionarySetValue(
-                dict,
-                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
-                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
-            )
-        }
-
-        // iOS 17 起 enqueue(_:) 被标记 deprecated，建议改用 sampleBufferRenderer；
-        // 但旧接口仍可正常工作，且跨 Xcode / SDK 版本最稳，这里保留。
-        layer.enqueue(buffer)
+        let semaphore = DispatchSemaphore(value: 0)
+        writer.finishWriting { semaphore.signal() }
+        semaphore.wait()
+        return url
     }
 
     private func makePixelBuffer() -> CVPixelBuffer? {
@@ -229,11 +239,20 @@ final class PipClockController: NSObject, ObservableObject,
         return result == kCVReturnSuccess ? buffer : nil
     }
 
-    private func drawClock(into pixelBuffer: CVPixelBuffer) -> Bool {
-        guard CVPixelBufferLockBaseAddress(pixelBuffer, []) == kCVReturnSuccess else { return false }
+    private func fillBlack(_ pixelBuffer: CVPixelBuffer) {
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, []) == kCVReturnSuccess else { return }
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
+        memset(base, 0, CVPixelBufferGetBytesPerRow(pixelBuffer) * CVPixelBufferGetHeight(pixelBuffer))
+    }
+
+    // MARK: - 绘制时钟
+
+    private func drawClock(into pixelBuffer: CVPixelBuffer) {
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, []) == kCVReturnSuccess else { return }
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
 
-        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return false }
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
         let bitmapInfo = CGBitmapInfo(rawValue:
             CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
         ).rawValue
@@ -245,7 +264,7 @@ final class PipClockController: NSObject, ObservableObject,
             bytesPerRow: CVPixelBufferGetBytesPerRow(pixelBuffer),
             space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: bitmapInfo
-        ) else { return false }
+        ) else { return }
 
         context.setFillColor(UIColor(red: 0.05, green: 0.06, blue: 0.08, alpha: 1).cgColor)
         context.fill(CGRect(x: 0, y: 0, width: frameWidth, height: frameHeight))
@@ -295,7 +314,6 @@ final class PipClockController: NSObject, ObservableObject,
                 .paragraphStyle: paragraph
             ]
         )
-        return true
     }
 
     private static func formatRemaining(_ seconds: TimeInterval) -> String {
@@ -307,45 +325,6 @@ final class PipClockController: NSObject, ObservableObject,
             ? String(format: "%02d:%02d:%02d", hours, minutes, secs)
             : String(format: "%02d:%02d", minutes, secs)
     }
-
-    // MARK: - AVPictureInPictureSampleBufferPlaybackDelegate（实时内容）
-
-    func pictureInPictureController(
-        _ pictureInPictureController: AVPictureInPictureController,
-        setPlaying playing: Bool
-    ) {}
-
-    func pictureInPictureControllerTimeRangeForPlayback(
-        _ pictureInPictureController: AVPictureInPictureController
-    ) -> CMTimeRange {
-        // 实时内容：起点用当前时间，时长无限
-        let start: CMTime
-        if let tb = timebase {
-            start = CMTimebaseGetTime(tb)
-        } else {
-            start = CMTime(seconds: CACurrentMediaTime(), preferredTimescale: 600)
-        }
-        return CMTimeRange(start: start, duration: .positiveInfinity)
-    }
-
-    func pictureInPictureControllerIsPlaybackPaused(
-        _ pictureInPictureController: AVPictureInPictureController
-    ) -> Bool { false }
-
-    func pictureInPictureController(
-        _ pictureInPictureController: AVPictureInPictureController,
-        didTransitionToRenderSize newRenderSize: CMVideoDimensions
-    ) {}
-
-    func pictureInPictureController(
-        _ pictureInPictureController: AVPictureInPictureController,
-        skipByInterval skipInterval: CMTime,
-        completion: () -> Void
-    ) { completion() }
-
-    func pictureInPictureControllerShouldProhibitBackgroundAudioPlayback(
-        _ pictureInPictureController: AVPictureInPictureController
-    ) -> Bool { false }
 
     // MARK: - AVPictureInPictureControllerDelegate
 

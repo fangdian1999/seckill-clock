@@ -19,13 +19,6 @@ struct MainView: View {
                 }
                 .padding(20)
             }
-
-            // 画中画的显示层宿主：必须真实在 window 上且可见，
-            // 系统才能抓到画面。用 offset 移到屏幕外，用户看不到，但不透明。
-            PipHostView()
-                .frame(width: 120, height: 68)
-                .offset(x: -400, y: -400)
-                .allowsHitTesting(false)
         }
         .preferredColorScheme(.dark)
         .task {
@@ -72,7 +65,7 @@ struct MainView: View {
     }
 
     private var clockCard: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 12) {
             Text(countdown.nowText)
                 .font(.system(size: 58, weight: .medium, design: .monospaced))
                 .monospacedDigit()
@@ -84,6 +77,17 @@ struct MainView: View {
                     .font(.system(size: 30, weight: .medium, design: .monospaced))
                     .foregroundStyle(.orange)
             }
+
+            // 画中画的视频宿主：真实显示在屏幕内（这是悬浮窗能抓到画面的必要条件）。
+            // 同时它也是悬浮窗内容的本地预览，你在这里看到什么，悬浮窗里就是什么。
+            PipHostView()
+                .frame(height: 150)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .stroke(Color.white.opacity(0.12), lineWidth: 1)
+                )
+
             Text(pip.status).font(.caption2).foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity)
