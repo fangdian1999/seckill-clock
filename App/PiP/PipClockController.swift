@@ -1,5 +1,6 @@
 import AVFoundation
 import AVKit
+import CoreImage
 import CoreMedia
 import CoreVideo
 import QuartzCore
@@ -55,6 +56,7 @@ final class PipClockController: NSObject, ObservableObject, AVPictureInPictureCo
 
     private let frameWidth = 960
     private let frameHeight = 540
+    private let ciContext = CIContext()
     private var sourceTrackID: CMPersistentTrackID = kCMPersistentTrackID_Invalid
 
     private override init() { super.init() }
@@ -127,20 +129,19 @@ final class PipClockController: NSObject, ObservableObject, AVPictureInPictureCo
 
         // 视频合成：每帧都用 CoreGraphics 画一次实时时钟。
         // 自己创建 pixelBuffer，不依赖 sourceFrame，避免帧不可写/不可用的问题。
-        let trackID = sourceTrackID
-        // 必须显式写 applyingCVPixelBuffer 标签：否则 Swift 会歧义匹配到
-        // applyingCIFiltersWithHandler 版本，闭包参数变成 AVAsynchronousCIImageFilteringRequest
-        // （没有 sourceFrame / finishVideoComposition(with:)）导致编译失败。
-        let composition = AVVideoComposition(asset: asset, applyingCVPixelBuffer: { [weak self] request in
+        // 用系统确定存在的 CIImage 滤镜接口（iOS 9+，iOS 17 仍可用）。
+        // 每帧：把时钟用 CoreGraphics 画进 pixelBuffer → 转 CIImage → 交给系统合成。
+        // 注意：iOS SDK 里没有 applyingCVPixelBuffer 这个初始化器，别再用它。
+        let context = ciContext
+        let composition = AVVideoComposition(asset: asset, applyingCIFiltersWithHandler: { [weak self] request in
             guard let self, let buffer = self.makePixelBuffer() else {
-                // 极端情况下拿不到 buffer，用源帧顶上，保证渲染管线不卡住。
-                if let fallback = request.sourceFrame(byTrackID: trackID) {
-                    request.finishVideoComposition(with: fallback)
-                }
+                // 拿不到自绘 buffer 时，原样返回源帧，保证渲染管线不中断。
+                request.finish(with: request.sourceImage, context: context)
                 return
             }
             self.drawClock(into: buffer)
-            request.finishVideoComposition(with: buffer)
+            let image = CIImage(cvImageBuffer: buffer)
+            request.finish(with: image, context: context)
         })
         item.videoComposition = composition
 
