@@ -1,0 +1,42 @@
+# 悬浮秒杀时钟 · 云编译精简版（含画中画悬浮 + 对时，不含 Widget/灵动岛）
+# 用途：GitHub Actions 无签名编译出 IPA，再用 iloader 重签安装。
+# 去掉 Widget 与 App Group 是为了规避免费账号重签时 App Group 授权失败的问题。
+
+name: SeckillClock
+options:
+  bundleIdPrefix: com.stackmaster
+  deploymentTarget:
+    iOS: "17.0"
+
+settings:
+  base:
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: ""
+    SWIFT_VERSION: "5.0"
+    SWIFT_STRICT_CONCURRENCY: minimal
+    TARGETED_DEVICE_FAMILY: "1"
+
+targets:
+  SeckillClock:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+        excludes:
+          - "Info.plist"
+          - "SeckillClock.entitlements"
+      - Shared
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: 悬浮秒杀时钟
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        # 画中画必须靠后台音频保活
+        UIBackgroundModes:
+          - audio
+        ITSAppUsesNonExemptEncryption: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.stackmaster.seckillclock
