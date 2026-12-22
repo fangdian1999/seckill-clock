@@ -20,12 +20,12 @@ struct MainView: View {
                 .padding(20)
             }
 
-            // 画中画的显示层宿主：必须真实在屏幕上，视觉上几乎不可见
+            // 画中画的显示层宿主：必须真实在 window 上且可见，
+            // 系统才能抓到画面。用 offset 移到屏幕外，用户看不到，但不透明。
             PipHostView()
                 .frame(width: 120, height: 68)
-                .opacity(0.01)
+                .offset(x: -400, y: -400)
                 .allowsHitTesting(false)
-                .padding(4)
         }
         .preferredColorScheme(.dark)
         .task {

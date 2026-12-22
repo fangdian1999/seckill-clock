@@ -26,12 +26,14 @@ final class PipClockController: NSObject, ObservableObject,
     @Published private(set) var isActive = false
     @Published private(set) var status = "未开启"
 
-    /// 承载显示层的视图，必须真实挂在屏幕上的视图层级里（见 PipHostView）。
-    /// 视觉上几乎透明，用户看不到，但系统要求它在 window 上。
+    /// 承载显示层的视图。必须真实挂在 window 上、且不能透明，
+    /// 否则系统画中画抓不到画面，只会显示纯黑。
+    /// 在 SwiftUI 里用 offset 移到屏幕外，用户看不到，但 layer 仍在 window 上。
     let hostingView: UIView = {
         let view = UIView(frame: CGRect(x: 0, y: 0, width: 120, height: 68))
         view.backgroundColor = .black
-        view.alpha = 0.01
+        view.alpha = 1.0
+        view.isHidden = false
         return view
     }()
 
@@ -39,6 +41,8 @@ final class PipClockController: NSObject, ObservableObject,
     private var pipController: AVPictureInPictureController?
     private var displayLink: CADisplayLink?
     private var possibleObservation: NSKeyValueObservation?
+    /// 显示层的时间基准：让它按「当前真实时间」解释每一帧，帧才能立即上屏。
+    private var timebase: CMTimebase?
     private let audio = SilentAudioPlayer()
     private let frameWidth = 960
     private let frameHeight = 540
@@ -51,6 +55,8 @@ final class PipClockController: NSObject, ObservableObject,
         do {
             try prepare()
             try audio.start()
+            // 先画几帧，确保 PiP 启动那一刻 layer 里已经有画面
+            for _ in 0..<8 { renderFrame() }
             startRendering()
             // 让系统重新向 delegate 索取一次播放状态（实时内容返回 infinite 时间范围）
             pipController?.invalidatePlaybackState()
@@ -99,6 +105,21 @@ final class PipClockController: NSObject, ObservableObject,
         layer.frame = hostingView.bounds
         layer.videoGravity = .resizeAspect
         layer.backgroundColor = UIColor.black.cgColor
+
+        // 关键修复①：给显示层设置基于本机时钟的时间基准，rate=1 让它正常走。
+        // 这样每一帧的 PTS 用「当前时间」就能被立即显示，而不是排队等待。
+        var tb: CMTimebase?
+        CMTimebaseCreateWithMasterClock(
+            allocator: kCFAllocatorDefault,
+            masterClock: CMClockGetHostTimeClock(),
+            timebaseOut: &tb
+        )
+        if let tb = tb {
+            CMTimebaseSetRate(tb, rate: 1.0)
+            layer.controlTimebase = tb
+            timebase = tb
+        }
+
         hostingView.layer.addSublayer(layer)
         displayLayer = layer
 
@@ -144,17 +165,28 @@ final class PipClockController: NSObject, ObservableObject,
         )
         guard fmtStatus == noErr, let format = formatDescription else { return }
 
-        // 没有 controlTimebase 时，显示层按 mach_absolute_time 时间线解释 PTS。
-        // CACurrentMediaTime() 正是这条时间线，用它做 PTS 可以让帧立刻显示、不积压。
+        // 关键修复②：PTS 用时间基准的「当前时刻」，和 layer 的时间线完全一致。
+        let pts: CMTime
+        if let tb = timebase {
+            pts = CMTimebaseGetTime(tb)
+        } else {
+            pts = CMTime(seconds: CACurrentMediaTime(), preferredTimescale: 600)
+        }
         var timing = CMSampleTimingInfo(
             duration: CMTime(value: 1, timescale: 10),
-            presentationTimeStamp: CMTime(seconds: CACurrentMediaTime(), preferredTimescale: 600),
+            presentationTimeStamp: pts,
             decodeTimeStamp: .invalid
         )
+
+        // 关键修复③：用 CreateForImageBuffer 而不是 CreateReadyWithImageBuffer，
+        // 产出带 sample 的 buffer，「立即显示」标记才能正确挂上去。
         var sampleBuffer: CMSampleBuffer?
-        let status = CMSampleBufferCreateReadyWithImageBuffer(
+        let status = CMSampleBufferCreateForImageBuffer(
             allocator: kCFAllocatorDefault,
             imageBuffer: pixelBuffer,
+            dataReady: true,
+            makeDataReadyCallback: nil,
+            refcon: nil,
             formatDescription: format,
             sampleTiming: &timing,
             sampleBufferOut: &sampleBuffer
@@ -286,11 +318,14 @@ final class PipClockController: NSObject, ObservableObject,
     func pictureInPictureControllerTimeRangeForPlayback(
         _ pictureInPictureController: AVPictureInPictureController
     ) -> CMTimeRange {
-        // 实时内容：时长返回 positiveInfinity
-        CMTimeRange(
-            start: CMTime(seconds: CACurrentMediaTime(), preferredTimescale: 600),
-            duration: .positiveInfinity
-        )
+        // 实时内容：起点用当前时间，时长无限
+        let start: CMTime
+        if let tb = timebase {
+            start = CMTimebaseGetTime(tb)
+        } else {
+            start = CMTime(seconds: CACurrentMediaTime(), preferredTimescale: 600)
+        }
+        return CMTimeRange(start: start, duration: .positiveInfinity)
     }
 
     func pictureInPictureControllerIsPlaybackPaused(
