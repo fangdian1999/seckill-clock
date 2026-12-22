@@ -40,7 +40,11 @@ final class CountdownManager: ObservableObject {
         let stored = SharedStore.targetDate
         let initial = stored ?? Self.nextTenMinuteBoundary()
         self.targetDate = initial
+        // init 阶段给属性赋值不会触发 didSet，这里必须手动同步到 SharedStore，
+        // 否则悬浮窗（画中画合成队列里独立读取）拿到的目标时间是 nil，倒计时恒为 00:00。
+        SharedStore.targetDate = initial
         self.eventName = SharedStore.eventName
+        SharedStore.eventName = self.eventName
         self.targetSecond = Calendar(identifier: .gregorian).component(.second, from: initial)
         self.isCalibrated = PrecisionClock.shared.isCalibrated
         self.calibrationText = isCalibrated

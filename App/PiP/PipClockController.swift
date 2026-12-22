@@ -23,7 +23,7 @@ enum PipError: LocalizedError {
 /// 原因是系统对这个内容源的实时帧支持很挑剔（尤其自签环境）。
 /// 换成系统最成熟的路线：
 ///   1) 运行时生成一个 960x540 的黑底占位视频（只生成一次，缓存到临时目录）；
-///   2) 用 AVVideoComposition(applyingCVPixelBuffer:) 在每一帧上画实时校准时钟；
+///   2) 用 AVVideoComposition(applyingCIFiltersWithHandler:) 在每一帧上画实时校准时钟；
 ///   3) AVPlayer 循环播放，AVPlayerLayer 挂到 hostingView；
 ///   4) AVPictureInPictureController(playerLayer:) 显示，requiresLinearPlayback 隐藏控制条。
 ///
@@ -140,7 +140,14 @@ final class PipClockController: NSObject, ObservableObject, AVPictureInPictureCo
                 return
             }
             self.drawClock(into: buffer)
-            let image = CIImage(cvImageBuffer: buffer)
+            let raw = CIImage(cvImageBuffer: buffer)
+            // 修复左右镜像：CoreGraphics 以 BGRA 直接写入 CVPixelBuffer 后，
+            // 经 CIImage → AVPlayerLayer → PiP 链路画面会水平翻转。
+            // 在交给合成前做一次水平镜像抵消（scaleX:-1 再平移回可见区域）。
+            let image = raw.transformed(
+                by: CGAffineTransform(scaleX: -1, y: 1)
+                    .translatedBy(x: -CGFloat(frameWidth), y: 0)
+            )
             request.finish(with: image, context: context)
         })
         item.videoComposition = composition
