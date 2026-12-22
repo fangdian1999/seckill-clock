@@ -40,7 +40,6 @@ final class PipClockController: NSObject, ObservableObject,
     private var displayLink: CADisplayLink?
     private var possibleObservation: NSKeyValueObservation?
     private let audio = SilentAudioPlayer()
-    private let renderQueue = DispatchQueue(label: "seckill.pip.render", qos: .userInteractive)
     private let frameWidth = 960
     private let frameHeight = 540
 
@@ -110,6 +109,9 @@ final class PipClockController: NSObject, ObservableObject,
         let controller = AVPictureInPictureController(contentSource: source)
         controller.delegate = self
         controller.canStartPictureInPictureAutomaticallyFromInline = true
+        // 关键：让画中画进入「线性播放」模式，系统就不会显示快进/快退那一排控制条。
+        // 实时时钟没有可跳转的时间轴，关掉这些按钮才不会遮挡时间。
+        controller.requiresLinearPlayback = true
         pipController = controller
     }
 
@@ -124,7 +126,9 @@ final class PipClockController: NSObject, ObservableObject,
     }
 
     @objc private func tick() {
-        renderQueue.async { [weak self] in self?.renderFrame() }
+        // 直接在主线程渲染：frame 只有一帧静态文字，绘制开销极小，
+        // 且避免后台线程操作 UIKit 绘图上下文导致偶发黑帧。
+        renderFrame()
     }
 
     private func renderFrame() {
@@ -156,6 +160,19 @@ final class PipClockController: NSObject, ObservableObject,
             sampleBufferOut: &sampleBuffer
         )
         guard status == noErr, let buffer = sampleBuffer else { return }
+
+        // 关键修复：给这一帧打上「立即显示」标记。
+        // 否则 enqueue 的帧要等到它的 PTS 时刻才显示；PiP 用自己的时间基准，
+        // 我们写的 CACurrentMediaTime() 与它对不上，帧就一直排队不显示 → 悬浮窗纯黑。
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(buffer, createIfNecessary: true),
+           CFArrayGetCount(attachments) > 0 {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+            CFDictionarySetValue(
+                dict,
+                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+            )
+        }
 
         // iOS 17 起 enqueue(_:) 被标记 deprecated，建议改用 sampleBufferRenderer；
         // 但旧接口仍可正常工作，且跨 Xcode / SDK 版本最稳，这里保留。
